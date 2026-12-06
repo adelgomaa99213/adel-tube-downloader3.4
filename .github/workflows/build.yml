@@ -1,0 +1,250 @@
+name: Build Adel Tube
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'نشر الـ APK في GitHub Releases'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERSION_CODE: ${{ github.run_number }}
+  VERSION_NAME: 1.0.${{ github.run_number }}
+  CONFIG_URL: ${{ vars.CONFIG_URL }}
+  GRADLE_OPTS: -Dorg.gradle.daemon=false
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1) اختبار الدخان على محاكي أندرويد قبل أي إصدار نهائي
+  # ------------------------------------------------------------------
+  smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # يبحث عن مجلد مشروع Gradle تلقائيًا (الجذر أو أي مجلد فرعي).
+      # وإذا كان المشروع مرفوعًا كملف .zip يفكّه بنفسه.
+      - name: Locate Gradle project
+        shell: bash
+        run: |
+          find_settings() {
+            find . -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) \
+              -not -path './.git/*' -not -path '*/node_modules/*' | awk '{ print length, $0 }' | sort -n | head -n1 | cut -d' ' -f2-
+          }
+          f="$(find_settings)"
+          if [ -z "$f" ]; then
+            zips="$(find . -maxdepth 2 -type f -name '*.zip' -not -path './.git/*')"
+            if [ -n "$zips" ]; then
+              echo "::warning::لم يُعثر على مشروع Gradle؛ سيتم فك ملفات zip الموجودة في المستودع."
+              while IFS= read -r z; do
+                [ -n "$z" ] || continue
+                d="_extracted/$(basename "$z" .zip)"; mkdir -p "$d"; unzip -o -q "$z" -d "$d" || true
+              done <<< "$zips"
+              f="$(find_settings)"
+            fi
+          fi
+          if [ -z "$f" ]; then
+            echo "::error::لا يوجد settings.gradle(.kts) في المستودع. ارفع ملفات المشروع (وليس ملف zip) إلى جذر المستودع."
+            echo "محتويات المستودع:"; ls -la; find . -maxdepth 2 -not -path './.git/*' | head -50
+            exit 1
+          fi
+          dir="$(dirname "$f")"
+          echo "Gradle project found in: $dir"
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+          cache-disabled: true   # نستخدم actions/cache يدويًا بالأسفل
+
+      - name: Cache Gradle + fonts (large assets)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.gradle/native
+            ${{ env.PROJECT_DIR }}/.gradle
+            ${{ env.PROJECT_DIR }}/app/src/main/res/font
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Unit tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: AVD cache
+        uses: actions/cache@v4
+        id: avd-cache
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-api34-x86_64-v1
+
+      - name: Create AVD snapshot (cache miss)
+        if: steps.avd-cache.outputs.cache-hit != 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: false
+          script: echo "Generated AVD snapshot for caching."
+
+      - name: Install APK + run connectedAndroidTest (smoke test)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          working-directory: ${{ env.PROJECT_DIR }}
+          script: gradle connectedAndroidTest --stacktrace
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            ${{ env.PROJECT_DIR }}/app/build/reports/androidTests
+            ${{ env.PROJECT_DIR }}/app/build/reports/tests
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------------------
+  # 2) بناء النسخة النهائية الموقعة بمفتاح ثابت
+  # ------------------------------------------------------------------
+  build-release:
+    needs: smoke-test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate Gradle project
+        shell: bash
+        run: |
+          find_settings() {
+            find . -maxdepth 4 -type f \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) \
+              -not -path './.git/*' -not -path '*/node_modules/*' | awk '{ print length, $0 }' | sort -n | head -n1 | cut -d' ' -f2-
+          }
+          f="$(find_settings)"
+          if [ -z "$f" ]; then
+            zips="$(find . -maxdepth 2 -type f -name '*.zip' -not -path './.git/*')"
+            if [ -n "$zips" ]; then
+              echo "::warning::لم يُعثر على مشروع Gradle؛ سيتم فك ملفات zip الموجودة في المستودع."
+              while IFS= read -r z; do
+                [ -n "$z" ] || continue
+                d="_extracted/$(basename "$z" .zip)"; mkdir -p "$d"; unzip -o -q "$z" -d "$d" || true
+              done <<< "$zips"
+              f="$(find_settings)"
+            fi
+          fi
+          if [ -z "$f" ]; then
+            echo "::error::لا يوجد settings.gradle(.kts) في المستودع. ارفع ملفات المشروع (وليس ملف zip) إلى جذر المستودع."
+            exit 1
+          fi
+          dir="$(dirname "$f")"
+          echo "Gradle project found in: $dir"
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+          cache-disabled: true
+
+      - name: Cache Gradle + fonts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.gradle/native
+            ${{ env.PROJECT_DIR }}/.gradle
+            ${{ env.PROJECT_DIR }}/app/src/main/res/font
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Decode keystore from secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::warning::KEYSTORE_BASE64 غير مضبوط. سيتم التوقيع بمفتاح debug (لا تنشر هذه النسخة)."
+            if [ "${{ github.ref_type }}" = "tag" ] || [ "${{ inputs.create_release }}" = "true" ]; then
+              echo "::error::لا يمكن إنشاء Release بدون مفتاح التوقيع الثابت."
+              exit 1
+            fi
+          else
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build signed release APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease --stacktrace
+
+      - name: Verify signature
+        run: |
+          APK=$(ls "$PROJECT_DIR"/app/build/outputs/apk/release/*.apk | head -n1)
+          APKSIGNER=$(ls $ANDROID_HOME/build-tools/*/apksigner | sort -V | tail -n1)
+          "$APKSIGNER" verify --print-certs "$APK" | head -n 5
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/AdelTube-v${VERSION_NAME}.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AdelTube-v${{ env.VERSION_NAME }}
+          path: dist/*.apk
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_number) }}
+          target_commitish: ${{ github.sha }}
+          name: عادل تيوب ${{ env.VERSION_NAME }}
+          files: dist/*.apk
+          generate_release_notes: true
